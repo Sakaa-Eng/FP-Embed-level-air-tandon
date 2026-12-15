@@ -1,7 +1,6 @@
 # Laporan Tugas Final Sistem Tertanam: Node Sensor Level Air Tandon Hemat Energi
 
-## Identitas Kelompok
-
+Identitas Kelompok:
 | Nama                        | NRP          |
 | --------------------------- | ------------ |
 | Muhammad Syaiful Kalam      | `5024241093` |
@@ -13,7 +12,7 @@
 
 ---
 
-## Ringkasan Pengerjaan
+## Pembahasan
 
 Kami membangun node sensor pengukur ketinggian air tandon berbasis mikrokontroler ESP32-S3 N16R8 dan sensor ultrasonik US-100. Kami menguji perangkat pada gelas ukur setinggi 15 cm dengan jarak permukaan air penuh sebesar 2 cm di bawah sensor.
 
