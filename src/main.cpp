@@ -1,251 +1,156 @@
 #include <Arduino.h>
-#include <SPI.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_GC9A01A.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <cstdarg>
 #include "driver/gpio.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
 
-enum class ModeOperasi : uint8_t {
-  REALTIME = 0,
-  DEEP_SLEEP_2M = 1,
-  UKUR_ARUS = 2
-};
+enum class Mode : uint8_t { REALTIME, LIGHT_SLEEP, DEEP_SLEEP };
 
 namespace Config {
 constexpr uint32_t CPU_FREQ_MHZ = 80;
 constexpr uint32_t SERIAL_BAUD = 115200;
+constexpr char WIFI_SSID[] = "NodeLevelAir";
+constexpr char WIFI_PASS[] = "sakahebat93";
 
 constexpr uint8_t BOOT_PIN = 0;
 constexpr uint8_t TRIG_PIN = 4;
 constexpr uint8_t ECHO_PIN = 5;
 
-constexpr uint8_t LCD_CS_PIN = 10;
-constexpr uint8_t LCD_MOSI_PIN = 11;
-constexpr uint8_t LCD_SCK_PIN = 12;
-constexpr uint8_t LCD_DC_PIN = 13;
-constexpr uint8_t LCD_RST_PIN = 14;
-constexpr uint8_t LCD_BLK_PIN = 15;
-constexpr uint32_t LCD_SPI_HZ = 24000000;
-
-constexpr float JARAK_SENSOR_KE_DASAR_CM = 15.0f;
+constexpr float JARAK_DASAR_CM = 15.0f;
 constexpr float JARAK_PENUH_CM = 2.0f;
-constexpr float MIN_JARAK_VALID_CM = 2.0f;
-constexpr float MAX_JARAK_VALID_CM = 400.0f;
-constexpr float KECEPATAN_SUARA_CM_PER_US = 0.0343f;
+constexpr float MIN_VALID_CM = 2.0f;
+constexpr float MAX_VALID_CM = 400.0f;
+constexpr float SUARA_CM_PER_US = 0.0343f;
 
 constexpr uint8_t JUMLAH_PING = 5;
-constexpr uint64_t ECHO_IDLE_TIMEOUT_US = 5000ULL;
+constexpr uint64_t ECHO_IDLE_US = 5000ULL;
 constexpr uint64_t ECHO_TIMEOUT_US = 30000ULL;
-constexpr uint64_t LIGHT_SLEEP_US = 60ULL * 1000ULL;
-constexpr uint64_t DEEP_SLEEP_US = 120ULL * 1000000ULL;
-constexpr uint32_t REALTIME_DELAY_MS = 1000;
-constexpr uint32_t PREVIEW_DEEPSLEEP_MS = 4000;
-constexpr uint32_t INFO_UKUR_ARUS_MS = 2000;
-constexpr uint32_t UKUR_ACTIVE_MS = 10000;
-constexpr uint64_t UKUR_LIGHT_SLEEP_US = 10ULL * 1000000ULL;
+constexpr uint64_t LIGHT_SLEEP_US = 60000ULL;
+constexpr uint64_t LIGHT_HOLD_US = 5000000ULL;
+constexpr uint64_t DEEP_SLEEP_US = 120000000ULL;
+constexpr uint32_t REALTIME_MS = 1000;
+constexpr uint32_t WIFI_LIGHT_MS = 5000;
+constexpr uint32_t WIFI_DEEP_MS = 8000;
+constexpr uint32_t TRANSISI_MS = 3000;
 constexpr uint32_t DEBOUNCE_MS = 40;
+constexpr size_t LOG_MAX_LEN = 1800;
 }
 
-RTC_DATA_ATTR ModeOperasi g_mode = ModeOperasi::REALTIME;
-RTC_DATA_ATTR uint32_t g_bootCount = 0;
+RTC_DATA_ATTR Mode g_mode = Mode::REALTIME;
+RTC_DATA_ATTR uint32_t g_siklus = 0;
 
-Adafruit_GC9A01A g_tft(&SPI, Config::LCD_DC_PIN, Config::LCD_CS_PIN, Config::LCD_RST_PIN);
-bool g_lcdAktif = false;
-bool g_kerangkaDigambar = false;
+WebServer g_server(80);
+bool g_wifiAktif = false;
+bool g_routesSiap = false;
+bool g_modePending = false;
+Mode g_modeBerikut = Mode::REALTIME;
+String g_log;
 
-struct HasilPengukuran {
+struct HasilUkur {
   float pingCm[Config::JUMLAH_PING];
-  uint8_t sampelValid;
-  float jarakMedianCm;
-  float tinggiAirCm;
-  float persentase;
-  uint64_t durasiAktifUs;
-  uint64_t durasiLightSleepUs;
+  uint8_t valid;
+  float jarakCm;
+  float tinggiCm;
+  float persen;
+  uint64_t aktifUs;
+  uint64_t sleepUs;
 };
 
-void konfigurasiSensor() {
-  setCpuFrequencyMhz(Config::CPU_FREQ_MHZ);
+static const char HTML_INDEX[] PROGMEM = R"rawliteral(<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ESP32-S3 Wireless Serial</title><style>body{margin:0;background:#0f172a;color:#e2e8f0;font-family:Consolas,monospace;display:flex;flex-direction:column;height:100vh}header{padding:10px 14px;background:#1e293b;display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;border-bottom:1px solid #334155}.ctrl{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.b{padding:3px 9px;border-radius:10px;font-size:12px;background:#065f46;color:#a7f3d0}.off{background:#7f1d1d;color:#fecaca}button{background:#334155;color:#f8fafc;border:1px solid #475569;padding:5px 10px;border-radius:6px;cursor:pointer;font:12px inherit}.rt{border-color:#0284c7;color:#7dd3fc}.ls{border-color:#0d9488;color:#5eead4}.ds{border-color:#d97706;color:#fcd34d}pre{flex:1;margin:0;padding:12px 14px;overflow-y:auto;white-space:pre-wrap;font-size:13px;line-height:1.45}</style></head><body><header><b>ESP32-S3 Wireless Serial</b><div class="ctrl"><span id="st" class="b">ONLINE</span><button class="rt" onclick="m('realtime')">Realtime</button><button class="ls" onclick="m('light')">Light-Sleep</button><button class="ds" onclick="m('deep')">Deep-Sleep</button><button onclick="clr()">Clear</button></div></header><pre id="log">Menghubungkan...</pre><script>const l=document.getElementById('log'),s=document.getElementById('st');let prev='';async function poll(){try{const r=await fetch('/log',{cache:'no-store'});if(!r.ok)throw 0;const t=await r.text();s.textContent='ONLINE';s.className='b';if(t!==prev){prev=t;l.textContent=t||'(kosong)';l.scrollTop=l.scrollHeight}}catch{s.textContent='OFFLINE / SLEEP';s.className='b off'}}async function m(x){await fetch('/mode?set='+x,{method:'POST'});setTimeout(poll,250)}async function clr(){await fetch('/clear',{method:'POST'});prev='';l.textContent='(kosong)'}poll();setInterval(poll,1000);</script></body></html>)rawliteral";
 
-  pinMode(Config::TRIG_PIN, OUTPUT);
-  digitalWrite(Config::TRIG_PIN, LOW);
-  gpio_hold_dis(static_cast<gpio_num_t>(Config::TRIG_PIN));
+void logPrintf(const char* fmt, ...) {
+  char buf[256];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
 
-  pinMode(Config::ECHO_PIN, INPUT);
-  pinMode(Config::BOOT_PIN, INPUT_PULLUP);
+  Serial.print(buf);
+  g_log += buf;
+  if (g_log.length() > Config::LOG_MAX_LEN) {
+    g_log.remove(0, g_log.length() - Config::LOG_MAX_LEN);
+  }
 }
 
-void nyalakanLcd() {
-  if (g_lcdAktif) {
-    return;
+void nyalakanWifi() {
+  if (g_wifiAktif) return;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(Config::WIFI_SSID, Config::WIFI_PASS);
+
+  if (!g_routesSiap) {
+    g_server.on("/", HTTP_GET, []() { g_server.send_P(200, "text/html", HTML_INDEX); });
+    g_server.on("/log", HTTP_GET, []() { g_server.send(200, "text/plain", g_log); });
+    g_server.on("/clear", HTTP_POST, []() {
+      g_log = "";
+      g_server.send(200, "text/plain", "OK");
+    });
+    g_server.on("/mode", HTTP_POST, []() {
+      const String s = g_server.arg("set");
+      if (s == "realtime") g_modeBerikut = Mode::REALTIME;
+      else if (s == "light") g_modeBerikut = Mode::LIGHT_SLEEP;
+      else if (s == "deep") g_modeBerikut = Mode::DEEP_SLEEP;
+      if (s == "realtime" || s == "light" || s == "deep") g_modePending = true;
+      g_server.send(200, "text/plain", "OK");
+    });
+    g_routesSiap = true;
   }
 
-  pinMode(Config::LCD_BLK_PIN, OUTPUT);
-  digitalWrite(Config::LCD_BLK_PIN, LOW);
-  gpio_hold_dis(static_cast<gpio_num_t>(Config::LCD_BLK_PIN));
-
-  pinMode(Config::LCD_RST_PIN, OUTPUT);
-  digitalWrite(Config::LCD_RST_PIN, HIGH);
-  gpio_hold_dis(static_cast<gpio_num_t>(Config::LCD_RST_PIN));
-
-  SPI.begin(Config::LCD_SCK_PIN, -1, Config::LCD_MOSI_PIN, Config::LCD_CS_PIN);
-  g_tft.begin(Config::LCD_SPI_HZ);
-  g_tft.setRotation(0);
-  g_tft.fillScreen(GC9A01A_BLACK);
-  digitalWrite(Config::LCD_BLK_PIN, HIGH);
-
-  g_lcdAktif = true;
-  g_kerangkaDigambar = false;
+  g_server.begin();
+  g_wifiAktif = true;
 }
 
-void matikanLcd() {
-  if (g_lcdAktif) {
-    g_tft.sendCommand(GC9A01A_DISPOFF);
-    g_tft.sendCommand(GC9A01A_SLPIN);
-    delay(5);
-    g_lcdAktif = false;
-    g_kerangkaDigambar = false;
-  }
-
-  pinMode(Config::LCD_BLK_PIN, OUTPUT);
-  digitalWrite(Config::LCD_BLK_PIN, LOW);
-  gpio_hold_en(static_cast<gpio_num_t>(Config::LCD_BLK_PIN));
-
-  pinMode(Config::LCD_RST_PIN, OUTPUT);
-  digitalWrite(Config::LCD_RST_PIN, HIGH);
-  gpio_hold_en(static_cast<gpio_num_t>(Config::LCD_RST_PIN));
+void matikanWifi() {
+  if (!g_wifiAktif) return;
+  g_server.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  g_wifiAktif = false;
 }
 
-void masukDeepSleep(uint64_t durasiUs, bool serialAktif) {
-  digitalWrite(Config::TRIG_PIN, LOW);
-  gpio_hold_en(static_cast<gpio_num_t>(Config::TRIG_PIN));
-  gpio_deep_sleep_hold_en();
-
-  if (serialAktif) {
-    Serial.printf("Masuk deep-sleep %llu detik...\n\n",
-                  static_cast<unsigned long long>(durasiUs / 1000000ULL));
-    Serial.flush();
-  }
-
-  esp_sleep_enable_timer_wakeup(durasiUs);
-  esp_deep_sleep_start();
-}
-
-bool cekTombolBootDitekan() {
-  if (digitalRead(Config::BOOT_PIN) != LOW) {
-    return false;
-  }
+bool tombolBootDitekan() {
+  if (digitalRead(Config::BOOT_PIN) != LOW) return false;
   delay(Config::DEBOUNCE_MS);
-  if (digitalRead(Config::BOOT_PIN) != LOW) {
-    return false;
-  }
+  if (digitalRead(Config::BOOT_PIN) != LOW) return false;
   while (digitalRead(Config::BOOT_PIN) == LOW) {
+    if (g_wifiAktif) g_server.handleClient();
     delay(10);
   }
   delay(Config::DEBOUNCE_MS);
   return true;
 }
 
-bool tungguDenganCekBoot(uint32_t durasiMs) {
-  const uint32_t mulaiMs = millis();
-  while (millis() - mulaiMs < durasiMs) {
-    if (cekTombolBootDitekan()) {
+bool tungguDanCekPindah(uint32_t durasiMs, bool cekBoot, Mode targetBoot) {
+  const uint32_t mulai = millis();
+  while (millis() - mulai < durasiMs) {
+    if (g_wifiAktif) g_server.handleClient();
+    if (g_modePending) {
+      g_mode = g_modeBerikut;
+      g_siklus = 0;
+      g_modePending = false;
       return true;
     }
-    delay(20);
+    if (cekBoot && tombolBootDitekan()) {
+      g_mode = targetBoot;
+      g_siklus = 0;
+      return true;
+    }
+    delay(10);
   }
   return false;
 }
 
-void cetakTengah(const char* teks, int16_t y, uint8_t ukuran, uint16_t warna, uint16_t bg) {
-  const int16_t lebar = static_cast<int16_t>(strlen(teks)) * 6 * ukuran;
-  const int16_t x = (240 - lebar) / 2;
-  g_tft.setCursor(x > 0 ? x : 0, y);
-  g_tft.setTextSize(ukuran);
-  g_tft.setTextColor(warna, bg);
-  g_tft.print(teks);
+bool tungguLevelPin(uint8_t pin, uint8_t level, uint64_t timeoutUs) {
+  const int64_t t0 = esp_timer_get_time();
+  while (digitalRead(pin) != level) {
+    if (static_cast<uint64_t>(esp_timer_get_time() - t0) > timeoutUs) return false;
+  }
+  return true;
 }
 
-void gambarKerangkaLcd(ModeOperasi mode) {
-  g_tft.fillScreen(GC9A01A_BLACK);
-  g_tft.drawCircle(120, 120, 117, 0x2945);
-  g_tft.drawCircle(120, 120, 116, 0x2945);
-
-  if (mode == ModeOperasi::REALTIME) {
-    cetakTengah("REALTIME", 26, 2, GC9A01A_CYAN, GC9A01A_BLACK);
-    cetakTengah("BOOT: DeepSleep", 200, 1, 0x8410, GC9A01A_BLACK);
-  } else {
-    cetakTengah("DEEP-SLEEP 2M", 26, 2, GC9A01A_YELLOW, GC9A01A_BLACK);
-    cetakTengah("BOOT: Ukur Arus", 200, 1, 0x8410, GC9A01A_BLACK);
-  }
-
-  g_tft.drawRoundRect(40, 116, 160, 18, 6, GC9A01A_WHITE);
-  g_kerangkaDigambar = true;
-}
-
-void tampilkanHasilLcd(const HasilPengukuran& hasil, ModeOperasi mode) {
-  if (!g_kerangkaDigambar) {
-    gambarKerangkaLcd(mode);
-  }
-
-  char buf[32];
-
-  g_tft.fillRect(36, 62, 168, 42, GC9A01A_BLACK);
-  if (hasil.sampelValid > 0) {
-    uint16_t warna = GC9A01A_GREEN;
-    if (hasil.persentase < 25.0f) {
-      warna = GC9A01A_RED;
-    } else if (hasil.persentase < 50.0f) {
-      warna = GC9A01A_ORANGE;
-    } else if (hasil.persentase >= 85.0f) {
-      warna = GC9A01A_CYAN;
-    }
-
-    snprintf(buf, sizeof(buf), "%.1f%%", hasil.persentase);
-    cetakTengah(buf, 68, 4, warna, GC9A01A_BLACK);
-
-    g_tft.fillRect(43, 119, 154, 12, 0x1082);
-    const int16_t fillW = static_cast<int16_t>((hasil.persentase / 100.0f) * 154.0f);
-    if (fillW > 0) {
-      g_tft.fillRect(43, 119, fillW, 12, warna);
-    }
-
-    g_tft.fillRect(32, 144, 176, 44, GC9A01A_BLACK);
-    snprintf(buf, sizeof(buf), "Air: %.1f cm", hasil.tinggiAirCm);
-    cetakTengah(buf, 146, 2, GC9A01A_WHITE, GC9A01A_BLACK);
-    snprintf(buf, sizeof(buf), "Jarak: %.1f cm", hasil.jarakMedianCm);
-    cetakTengah(buf, 168, 2, 0xBDF7, GC9A01A_BLACK);
-  } else {
-    cetakTengah("ERR", 68, 4, GC9A01A_RED, GC9A01A_BLACK);
-    g_tft.fillRect(43, 119, 154, 12, 0x1082);
-    g_tft.fillRect(32, 144, 176, 44, GC9A01A_BLACK);
-    cetakTengah("Cek Sensor!", 154, 2, GC9A01A_RED, GC9A01A_BLACK);
-  }
-
-  g_tft.fillRect(60, 188, 120, 10, GC9A01A_BLACK);
-  snprintf(buf, sizeof(buf), "Siklus #%lu", static_cast<unsigned long>(g_bootCount));
-  cetakTengah(buf, 188, 1, 0x8410, GC9A01A_BLACK);
-}
-
-void tampilkanBannerFase(const char* judul, const char* fase, const char* catatan, uint16_t warna) {
-  nyalakanLcd();
-  g_tft.fillScreen(GC9A01A_BLACK);
-  g_tft.drawCircle(120, 120, 117, warna);
-  g_tft.drawCircle(120, 120, 116, warna);
-
-  cetakTengah(judul, 64, 2, warna, GC9A01A_BLACK);
-  cetakTengah(fase, 104, 2, GC9A01A_WHITE, GC9A01A_BLACK);
-  cetakTengah(catatan, 142, 1, GC9A01A_CYAN, GC9A01A_BLACK);
-  cetakTengah("Tekan RST -> Realtime", 168, 1, GC9A01A_YELLOW, GC9A01A_BLACK);
-}
-
-float bacaJarakSekaliCm() {
-  const int64_t tIdleStart = esp_timer_get_time();
-  while (digitalRead(Config::ECHO_PIN) == HIGH) {
-    if (static_cast<uint64_t>(esp_timer_get_time() - tIdleStart) > Config::ECHO_IDLE_TIMEOUT_US) {
-      return -1.0f;
-    }
-  }
+float bacaJarakCm() {
+  if (!tungguLevelPin(Config::ECHO_PIN, LOW, Config::ECHO_IDLE_US)) return -1.0f;
 
   digitalWrite(Config::TRIG_PIN, LOW);
   delayMicroseconds(2);
@@ -253,237 +158,174 @@ float bacaJarakSekaliCm() {
   delayMicroseconds(10);
   digitalWrite(Config::TRIG_PIN, LOW);
 
-  const int64_t tWaitStart = esp_timer_get_time();
-  while (digitalRead(Config::ECHO_PIN) == LOW) {
-    if (static_cast<uint64_t>(esp_timer_get_time() - tWaitStart) > Config::ECHO_TIMEOUT_US) {
-      return -1.0f;
-    }
-  }
+  if (!tungguLevelPin(Config::ECHO_PIN, HIGH, Config::ECHO_TIMEOUT_US)) return -1.0f;
+  const int64_t tStart = esp_timer_get_time();
+  if (!tungguLevelPin(Config::ECHO_PIN, LOW, Config::ECHO_TIMEOUT_US)) return -1.0f;
+  const int64_t durasiUs = esp_timer_get_time() - tStart;
 
-  const int64_t tEchoStart = esp_timer_get_time();
-  while (digitalRead(Config::ECHO_PIN) == HIGH) {
-    if (static_cast<uint64_t>(esp_timer_get_time() - tEchoStart) > Config::ECHO_TIMEOUT_US) {
-      return -1.0f;
-    }
-  }
-  const int64_t durasiUs = esp_timer_get_time() - tEchoStart;
-
-  if (durasiUs <= 0) {
-    return -1.0f;
-  }
-
-  const float jarakCm = (static_cast<float>(durasiUs) * Config::KECEPATAN_SUARA_CM_PER_US) / 2.0f;
-  if (jarakCm < Config::MIN_JARAK_VALID_CM || jarakCm > Config::MAX_JARAK_VALID_CM) {
-    return -1.0f;
-  }
-  return jarakCm;
+  const float jarak = (static_cast<float>(durasiUs) * Config::SUARA_CM_PER_US) / 2.0f;
+  return (jarak >= Config::MIN_VALID_CM && jarak <= Config::MAX_VALID_CM) ? jarak : -1.0f;
 }
 
-void masukLightSleep(uint64_t durasiUs) {
-  esp_sleep_enable_timer_wakeup(durasiUs);
+float hitungMedian(float* a, uint8_t n) {
+  for (uint8_t i = 1; i < n; i++) {
+    const float key = a[i];
+    int8_t j = static_cast<int8_t>(i) - 1;
+    while (j >= 0 && a[j] > key) {
+      a[j + 1] = a[j];
+      j--;
+    }
+    a[j + 1] = key;
+  }
+  return (n % 2 == 0) ? (a[n / 2 - 1] + a[n / 2]) / 2.0f : a[n / 2];
+}
+
+void masukLightSleep(uint64_t us) {
+  esp_sleep_enable_timer_wakeup(us);
   esp_light_sleep_start();
 }
 
-float hitungMedian(float* data, uint8_t count) {
-  for (uint8_t i = 1; i < count; i++) {
-    const float key = data[i];
-    int8_t j = static_cast<int8_t>(i) - 1;
-    while (j >= 0 && data[j] > key) {
-      data[j + 1] = data[j];
-      j--;
-    }
-    data[j + 1] = key;
-  }
+void masukDeepSleep(uint64_t us) {
+  logPrintf("Masuk deep-sleep %llu detik...\n\n", static_cast<unsigned long long>(us / 1000000ULL));
+  tungguDanCekPindah(200, false, Mode::REALTIME);
+  Serial.flush();
+  matikanWifi();
 
-  if (count % 2 == 0) {
-    return (data[(count / 2) - 1] + data[count / 2]) / 2.0f;
-  }
-  return data[count / 2];
+  digitalWrite(Config::TRIG_PIN, LOW);
+  gpio_hold_en(static_cast<gpio_num_t>(Config::TRIG_PIN));
+  gpio_deep_sleep_hold_en();
+
+  esp_sleep_enable_timer_wakeup(us);
+  esp_deep_sleep_start();
 }
 
-HasilPengukuran ukurLevelAir() {
-  HasilPengukuran hasil = {};
-  float validPings[Config::JUMLAH_PING] = {};
-
-  const int64_t tMulaiSiklusUs = esp_timer_get_time();
+HasilUkur ukurLevelAir(bool pakaiLightSleep) {
+  HasilUkur h = {};
+  float valid[Config::JUMLAH_PING] = {};
+  const int64_t tSiklus = esp_timer_get_time();
 
   for (uint8_t i = 0; i < Config::JUMLAH_PING; i++) {
-    const float jarak = bacaJarakSekaliCm();
-    hasil.pingCm[i] = jarak;
-
-    if (jarak > 0.0f) {
-      validPings[hasil.sampelValid++] = jarak;
-    }
+    h.pingCm[i] = bacaJarakCm();
+    if (h.pingCm[i] > 0.0f) valid[h.valid++] = h.pingCm[i];
 
     if (i < Config::JUMLAH_PING - 1) {
-      const int64_t tSleepStart = esp_timer_get_time();
-      masukLightSleep(Config::LIGHT_SLEEP_US);
-      const int64_t tSleepElapsed = esp_timer_get_time() - tSleepStart;
-      if (tSleepElapsed > 0) {
-        hasil.durasiLightSleepUs += static_cast<uint64_t>(tSleepElapsed);
-      }
+      const int64_t t0 = esp_timer_get_time();
+      if (pakaiLightSleep) masukLightSleep(Config::LIGHT_SLEEP_US);
+      else tungguDanCekPindah(static_cast<uint32_t>(Config::LIGHT_SLEEP_US / 1000ULL), false, Mode::REALTIME);
+      const int64_t dt = esp_timer_get_time() - t0;
+      if (dt > 0) h.sleepUs += static_cast<uint64_t>(dt);
     }
   }
 
-  if (hasil.sampelValid > 0) {
-    hasil.jarakMedianCm = hitungMedian(validPings, hasil.sampelValid);
-    const float tinggiAirMaks = Config::JARAK_SENSOR_KE_DASAR_CM - Config::JARAK_PENUH_CM;
-    hasil.tinggiAirCm = constrain(Config::JARAK_SENSOR_KE_DASAR_CM - hasil.jarakMedianCm, 0.0f, tinggiAirMaks);
-    hasil.persentase = (hasil.tinggiAirCm / tinggiAirMaks) * 100.0f;
+  if (h.valid > 0) {
+    h.jarakCm = hitungMedian(valid, h.valid);
+    const float tinggiMaks = Config::JARAK_DASAR_CM - Config::JARAK_PENUH_CM;
+    h.tinggiCm = constrain(Config::JARAK_DASAR_CM - h.jarakCm, 0.0f, tinggiMaks);
+    h.persen = (h.tinggiCm / tinggiMaks) * 100.0f;
   }
 
-  const int64_t totalUs = esp_timer_get_time() - tMulaiSiklusUs;
-  if (totalUs > 0 && static_cast<uint64_t>(totalUs) > hasil.durasiLightSleepUs) {
-    hasil.durasiAktifUs = static_cast<uint64_t>(totalUs) - hasil.durasiLightSleepUs;
+  const int64_t totalUs = esp_timer_get_time() - tSiklus;
+  if (totalUs > 0 && static_cast<uint64_t>(totalUs) > h.sleepUs) {
+    h.aktifUs = static_cast<uint64_t>(totalUs) - h.sleepUs;
   }
-
-  return hasil;
+  return h;
 }
 
-const char* namaPenyebabBangun(esp_sleep_wakeup_cause_t cause) {
-  switch (cause) {
-    case ESP_SLEEP_WAKEUP_TIMER:
-      return "Deep-Sleep Timer";
-    case ESP_SLEEP_WAKEUP_UNDEFINED:
-      return "Power-On / Reset";
-    default:
-      return "Lainnya";
-  }
-}
+void cetakHasil(const HasilUkur& h, esp_sleep_wakeup_cause_t cause, bool pakaiLightSleep) {
+  const char* modeStr = (g_mode == Mode::REALTIME) ? "REALTIME" : (g_mode == Mode::LIGHT_SLEEP ? "LIGHT-SLEEP" : "DEEP-SLEEP");
+  const char* wakeStr = (cause == ESP_SLEEP_WAKEUP_TIMER) ? "Deep-Sleep Timer" : "Power-On / Reset";
 
-const char* namaMode(ModeOperasi mode) {
-  switch (mode) {
-    case ModeOperasi::REALTIME:
-      return "REALTIME";
-    case ModeOperasi::DEEP_SLEEP_2M:
-      return "DEEP-SLEEP 2M";
-    case ModeOperasi::UKUR_ARUS:
-      return "UKUR ARUS";
-    default:
-      return "UNKNOWN";
-  }
-}
-
-void cetakHasil(const HasilPengukuran& hasil, esp_sleep_wakeup_cause_t wakeupCause, ModeOperasi mode) {
-  Serial.printf("\n=== Siklus #%lu | %s | Wakeup: %s | CPU: %lu MHz ===\n",
-                static_cast<unsigned long>(g_bootCount),
-                namaMode(mode),
-                namaPenyebabBangun(wakeupCause),
-                static_cast<unsigned long>(getCpuFrequencyMhz()));
+  logPrintf("\n=== Siklus #%lu | %s | Wakeup: %s | CPU: %lu MHz ===\n",
+            static_cast<unsigned long>(g_siklus), modeStr, wakeStr, static_cast<unsigned long>(getCpuFrequencyMhz()));
 
   for (uint8_t i = 0; i < Config::JUMLAH_PING; i++) {
-    if (hasil.pingCm[i] > 0.0f) {
-      Serial.printf("  Ping %u: %.2f cm\n", i + 1, hasil.pingCm[i]);
-    } else {
-      Serial.printf("  Ping %u: Timeout / di luar rentang\n", i + 1);
-    }
+    if (h.pingCm[i] > 0.0f) logPrintf("  Ping %u: %.2f cm\n", i + 1, h.pingCm[i]);
+    else logPrintf("  Ping %u: Timeout / di luar rentang\n", i + 1);
   }
 
-  if (hasil.sampelValid > 0) {
-    Serial.printf("Median jarak ke permukaan : %.2f cm (%u/%u valid)\n",
-                  hasil.jarakMedianCm, hasil.sampelValid, Config::JUMLAH_PING);
-    Serial.printf("Estimasi tinggi air       : %.2f cm (%.1f%%)\n",
-                  hasil.tinggiAirCm, hasil.persentase);
+  if (h.valid > 0) {
+    logPrintf("Median jarak ke permukaan : %.2f cm (%u/%u valid)\n", h.jarakCm, h.valid, Config::JUMLAH_PING);
+    logPrintf("Estimasi tinggi air       : %.2f cm (%.1f%%)\n", h.tinggiCm, h.persen);
   } else {
-    Serial.println("Semua ping gagal terbaca. Cek wiring sensor (TRIG=4, ECHO=5, VCC, GND).");
+    logPrintf("Semua ping gagal terbaca. Cek wiring sensor (TRIG=4, ECHO=5, VCC, GND).\n");
   }
 
-  Serial.printf("Durasi fase               : Aktif %.2f ms | Light-Sleep %.2f ms | Deep-Sleep %llu s\n",
-                static_cast<double>(hasil.durasiAktifUs) / 1000.0,
-                static_cast<double>(hasil.durasiLightSleepUs) / 1000.0,
-                static_cast<unsigned long long>(Config::DEEP_SLEEP_US / 1000000ULL));
-}
-
-void jalankanUjiUkurArus() {
-  g_mode = ModeOperasi::UKUR_ARUS;
-  g_bootCount++;
-
-  tampilkanBannerFase("UKUR ARUS 1/3", "ACTIVE 10 dtk", "Catat mA saat LCD mati", GC9A01A_GREEN);
-  delay(Config::INFO_UKUR_ARUS_MS);
-  matikanLcd();
-
-  const uint32_t mulaiAktifMs = millis();
-  while (millis() - mulaiAktifMs < Config::UKUR_ACTIVE_MS) {
-    (void)bacaJarakSekaliCm();
-    delay(20);
-  }
-
-  tampilkanBannerFase("UKUR ARUS 2/3", "LIGHT-SLEEP 10s", "Catat mA saat LCD mati", GC9A01A_CYAN);
-  delay(Config::INFO_UKUR_ARUS_MS);
-  matikanLcd();
-  masukLightSleep(Config::UKUR_LIGHT_SLEEP_US);
-
-  tampilkanBannerFase("UKUR ARUS 3/3", "DEEP-SLEEP 120s", "Catat mA saat LCD mati", GC9A01A_ORANGE);
-  delay(Config::INFO_UKUR_ARUS_MS);
-  matikanLcd();
-  masukDeepSleep(Config::DEEP_SLEEP_US, false);
-}
-
-void jalankanSiklusDeepSleep(esp_sleep_wakeup_cause_t wakeupCause) {
-  g_bootCount++;
-  const HasilPengukuran hasil = ukurLevelAir();
-
-  nyalakanLcd();
-  tampilkanHasilLcd(hasil, ModeOperasi::DEEP_SLEEP_2M);
-  cetakHasil(hasil, wakeupCause, ModeOperasi::DEEP_SLEEP_2M);
-
-  const uint8_t detikTotal = Config::PREVIEW_DEEPSLEEP_MS / 1000;
-  for (uint8_t sisa = detikTotal; sisa > 0; sisa--) {
-    char buf[24];
-    snprintf(buf, sizeof(buf), "Tidur %us", sisa);
-    g_tft.fillRect(72, 46, 96, 12, GC9A01A_BLACK);
-    cetakTengah(buf, 46, 1, GC9A01A_YELLOW, GC9A01A_BLACK);
-
-    if (tungguDenganCekBoot(1000)) {
-      g_bootCount = 0;
-      Serial.println("\n[INFO] Beralih ke MODE UKUR ARUS 3 fase.");
-      Serial.flush();
-      jalankanUjiUkurArus();
-    }
-  }
-
-  matikanLcd();
-  masukDeepSleep(Config::DEEP_SLEEP_US, true);
+  logPrintf("Durasi fase               : Aktif %.2f ms | %s %.2f ms | Deep-Sleep %llu s\n",
+            static_cast<double>(h.aktifUs) / 1000.0,
+            pakaiLightSleep ? "Light-Sleep" : "Jeda AP",
+            static_cast<double>(h.sleepUs) / 1000.0,
+            static_cast<unsigned long long>(Config::DEEP_SLEEP_US / 1000000ULL));
 }
 
 void setup() {
-  konfigurasiSensor();
+  setCpuFrequencyMhz(Config::CPU_FREQ_MHZ);
+  pinMode(Config::TRIG_PIN, OUTPUT);
+  digitalWrite(Config::TRIG_PIN, LOW);
+  gpio_hold_dis(static_cast<gpio_num_t>(Config::TRIG_PIN));
+  pinMode(Config::ECHO_PIN, INPUT);
+  pinMode(Config::BOOT_PIN, INPUT_PULLUP);
 
-  const esp_sleep_wakeup_cause_t wakeupCause = esp_sleep_get_wakeup_cause();
-  if (wakeupCause != ESP_SLEEP_WAKEUP_TIMER) {
-    g_mode = ModeOperasi::REALTIME;
-    g_bootCount = 0;
-  }
-
-  if (g_mode == ModeOperasi::UKUR_ARUS) {
-    jalankanUjiUkurArus();
-  }
-
+  g_log.reserve(Config::LOG_MAX_LEN + 256);
   Serial.begin(Config::SERIAL_BAUD);
 
-  if (g_mode == ModeOperasi::DEEP_SLEEP_2M) {
-    jalankanSiklusDeepSleep(wakeupCause);
+  const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  if (cause != ESP_SLEEP_WAKEUP_TIMER) {
+    g_mode = Mode::REALTIME;
+    g_siklus = 0;
   }
 
-  nyalakanLcd();
-  gambarKerangkaLcd(ModeOperasi::REALTIME);
-  Serial.println("\n[INFO] Mode REALTIME aktif. Tekan BOOT -> Deep-Sleep 2M -> Ukur Arus | RST -> Realtime.");
+  if (g_mode == Mode::DEEP_SLEEP) {
+    g_siklus++;
+    const HasilUkur h = ukurLevelAir(true);
+    nyalakanWifi();
+    cetakHasil(h, cause, true);
+    logPrintf("[INFO] Jendela 8 detik aktif sebelum Deep-Sleep 120 dtk (RST -> Realtime).\n");
+    if (!tungguDanCekPindah(Config::WIFI_DEEP_MS, false, Mode::REALTIME)) {
+      masukDeepSleep(Config::DEEP_SLEEP_US);
+    }
+  }
+
+  nyalakanWifi();
+  logPrintf("\n[INFO] Wireless Serial: http://%s | SSID: %s | Pass: %s\n",
+            WiFi.softAPIP().toString().c_str(), Config::WIFI_SSID, Config::WIFI_PASS);
+  logPrintf("[INFO] Mode REALTIME aktif. BOOT -> Light-Sleep -> Deep-Sleep | RST -> Realtime.\n");
 }
 
 void loop() {
-  if (g_mode != ModeOperasi::REALTIME) {
-    return;
-  }
+  switch (g_mode) {
+    case Mode::REALTIME: {
+      g_siklus++;
+      const HasilUkur h = ukurLevelAir(false);
+      cetakHasil(h, ESP_SLEEP_WAKEUP_UNDEFINED, false);
+      tungguDanCekPindah(Config::REALTIME_MS, true, Mode::LIGHT_SLEEP);
+      break;
+    }
 
-  g_bootCount++;
-  const HasilPengukuran hasil = ukurLevelAir();
-  tampilkanHasilLcd(hasil, ModeOperasi::REALTIME);
-  cetakHasil(hasil, ESP_SLEEP_WAKEUP_UNDEFINED, ModeOperasi::REALTIME);
+    case Mode::LIGHT_SLEEP: {
+      if (g_siklus == 0) {
+        logPrintf("\n[INFO] Masuk Mode LIGHT-SLEEP (5 ping + Light-Sleep 60ms, tidur 5 dtk).\n");
+        if (tungguDanCekPindah(Config::TRANSISI_MS, true, Mode::DEEP_SLEEP)) break;
+      }
+      Serial.flush();
+      matikanWifi();
 
-  if (tungguDenganCekBoot(Config::REALTIME_DELAY_MS)) {
-    g_mode = ModeOperasi::DEEP_SLEEP_2M;
-    g_bootCount = 0;
-    g_kerangkaDigambar = false;
-    jalankanSiklusDeepSleep(ESP_SLEEP_WAKEUP_UNDEFINED);
+      g_siklus++;
+      const HasilUkur h = ukurLevelAir(true);
+      masukLightSleep(Config::LIGHT_HOLD_US);
+
+      nyalakanWifi();
+      cetakHasil(h, ESP_SLEEP_WAKEUP_TIMER, true);
+      logPrintf("[INFO] Light-Sleep 5 dtk selesai. BOOT -> Deep-Sleep | RST -> Realtime.\n");
+      tungguDanCekPindah(Config::WIFI_LIGHT_MS, true, Mode::DEEP_SLEEP);
+      break;
+    }
+
+    case Mode::DEEP_SLEEP: {
+      logPrintf("\n[INFO] Masuk Mode DEEP-SLEEP (tidur 2 menit / 120 dtk). Tekan RST -> Realtime.\n");
+      if (!tungguDanCekPindah(Config::TRANSISI_MS, false, Mode::REALTIME)) {
+        masukDeepSleep(Config::DEEP_SLEEP_US);
+      }
+      break;
+    }
   }
 }
